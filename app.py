@@ -82,12 +82,12 @@ from mikro.inputs.render import (
 )
 from mikro.pyramid import axes_for
 
-from converter_metadata import device, devices, setting, text
+from converter_metadata import device, devices, merge_states, setting, text
 from logos import declare_logos, logo_of
 from ome_metadata import (
     COLOR_BY_EMISSION,
     FAR_RED,
-    channel_lightpath,
+    channel_instrument,
     channel_optikit,
     find_instrument,
     find_objective,
@@ -857,12 +857,10 @@ def channel_anchors(
             value_histogram=spec.histogram,
             label=LabelInput(label=spec.label),
             microscope=(
-                channel_optikit(spec.ome, spec.index, spec.label, instrument)
-                if spec.ome is not None
-                else None
-            ),
-            light_graph=(
-                channel_lightpath(spec.ome, image, instrument)
+                merge_states(
+                    channel_optikit(spec.ome, spec.index, spec.label, instrument),
+                    channel_instrument(spec.ome, image, instrument),
+                )
                 if spec.ome is not None
                 else None
             ),
