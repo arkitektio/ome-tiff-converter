@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.1.6 (2026-12-18)
+
+### Bug Fixes
+
+- A channel's light path is the state of a content-stored instrument, on arkitekt 19.9, rekuest 19.7
+  and mikro 16.2
+  ([`90677be`](https://github.com/arkitektio/ome-tiff-converter/commit/90677be14881c703e20c368603c572e220b84f23))
+
+
 ## v0.1.5 (2026-11-25)
 
 ### Bug Fixes
