@@ -1,15 +1,7 @@
-"""OME metadata: reading an OME document into mikro inputs.
+"""Reading the OME document a file carries.
 
-The OME-TIFF/CZI/LIF path is an OME document by definition. (The same module serves
-the OBF converter in `testing/`, whose files carry one alongside the stacks.)
-
-Everything here walks the `ome_types` object graph, so it lives beside its callers
-rather than in `mikro`: the client has no `ome-types` dependency and no business
-acquiring one. What *is* generic — the setting/device builders, the colour helpers, the
-light-port pair — lives in `converter_metadata`, `mikro.inputs.render` and
-`mikro.inputs.lightpath`, and is imported back here.
-
-Two conventions worth stating once, because both are load-bearing:
+The same file in `ome-converter` and `ome-tiff-converter`. Everything here walks the
+`ome_types` object graph. Two conventions worth stating once, because both are load-bearing:
 
 * **A missing unit means micrometers.** That is OME's schema default for every physical
   size, so `to_micrometer` returns the value unchanged rather than refusing it.
@@ -20,31 +12,9 @@ Two conventions worth stating once, because both are load-bearing:
 
 from __future__ import annotations
 
-from typing import Any
 from collections.abc import Sequence
+from typing import Any
 
-from mikro.api.schema import (
-    BeamSplitterElementInput,
-    ChannelKind,
-    ChannelSpectrumInput,
-    DetectorElementInput,
-    FilterElementInput,
-    FilterKind,
-    LampElementInput,
-    LaserElementInput,
-    ObjectiveElementInput,
-    ObjectiveImmersion,
-    OpticalElementInput,
-    OptikitStateInput,
-    PinholeElementInput,
-    PortRole,
-    PulseKind,
-    SampleElementInput,
-    SpectrumInput,
-)
-from mikro.inputs.lightpath import in_out as _in_out
-from mikro.inputs.lightpath import port as _port
-from converter_metadata import InstrumentPath, device, devices, merge_states, setting, text
 from mikro.inputs.render import rgba
 
 # OME's length vocabulary, in micrometers per unit. Deliberately partial: `pixel` and
@@ -97,36 +67,6 @@ COLOR_BY_EMISSION = (
 
 
 FAR_RED = (255, 70, 70)
-
-
-IMMERSION_BY_OME = {
-    "Oil": ObjectiveImmersion.OIL,
-    "Water": ObjectiveImmersion.WATER,
-    "WaterDipping": ObjectiveImmersion.WATER_DIPPING,
-    "Air": ObjectiveImmersion.AIR,
-    "Multi": ObjectiveImmersion.MULTI,
-    "Glycerol": ObjectiveImmersion.GLYCEROL,
-}
-
-
-FILTER_KIND_BY_OME = {
-    "Dichroic": FilterKind.DICHROIC,
-    "LongPass": FilterKind.LONG_PASS,
-    "ShortPass": FilterKind.SHORT_PASS,
-    "BandPass": FilterKind.BAND_PASS,
-    "MultiPass": FilterKind.MULTI_PASS,
-    "NeutralDensity": FilterKind.NEUTRAL_DENSITY,
-    "Tuneable": FilterKind.TUNEABLE,
-}
-
-
-PULSE_KIND_BY_OME = {
-    "CW": PulseKind.CW,
-    "Single": PulseKind.SINGLE,
-    "QSwitched": PulseKind.QSWITCHED,
-    "Repetitive": PulseKind.REPETITIVE,
-    "ModeLocked": PulseKind.MODE_LOCKED,
-}
 
 
 def unit_symbol(unit: Any) -> str | None:
@@ -262,465 +202,34 @@ def light_sources(instrument: Any | None) -> list[Any]:
     ]
 
 
-def channel_sources(instrument: Any | None, channel: Any) -> list[Any]:
-    """The emitters that lit *this* channel.
-
-    ``LightSourceSettings`` names the one source the channel actually used, and using it
-    is the difference between a graph that describes the acquisition and one that
-    asserts every laser on the bench fired into every channel. Only when the channel
-    names none does the instrument's full list stand in — at that point the file
-    genuinely does not say which, and listing what was available is the honest reading.
-    """
-    every = light_sources(instrument)
+def find_source(instrument: Any | None, channel: Any) -> Any | None:
+    """The emitter that lit *this* channel: the one its ``LightSourceSettings`` name. Of a
+    channel that names none, the file does not say which of the instrument's it was."""
     settings_ref = getattr(channel, "light_source_settings", None)
     if settings_ref is None:
-        return every
-    named = [s for s in every if s.id == settings_ref.id]
-    return named or every
+        return None
+    found = [s for s in light_sources(instrument) if s.id == settings_ref.id]
+    return found[0] if found else None
 
 
-def resolve_filters(instrument: Any | None, refs: Sequence[Any]) -> list[Any]:
+def find_filters(instrument: Any | None, refs: Sequence[Any]) -> list[Any]:
     if instrument is None:
         return []
     by_id = {f.id: f for f in instrument.filters}
     return [by_id[r.id] for r in refs if r.id in by_id]
 
 
-def resolve_dichroic(instrument: Any | None, light_path: Any | None) -> Any | None:
-    if instrument is None or light_path is None or light_path.dichroic_ref is None:
+def find_dichroic(instrument: Any | None, holder: Any | None) -> Any | None:
+    """The dichroic of a light path or of a filter set."""
+    if instrument is None or holder is None or holder.dichroic_ref is None:
         return None
-    found = [d for d in instrument.dichroics if d.id == light_path.dichroic_ref.id]
+    found = [d for d in instrument.dichroics if d.id == holder.dichroic_ref.id]
     return found[0] if found else None
 
 
-def _band(transmittance_range: Any | None) -> SpectrumInput | None:
-    """A filter's passband, as a spectrum on the port it leaves by.
-
-    ``FilterElementInput`` has no band fields at all — a passband is a property of the
-    light coming out, not of the glass — so this is where OME's TransmittanceRange lands.
-    """
-    if transmittance_range is None:
+def find_filter_set(instrument: Any | None, channel: Any) -> Any | None:
+    ref = getattr(channel, "filter_set_ref", None)
+    if instrument is None or ref is None:
         return None
-    low = nm(transmittance_range.cut_in, transmittance_range.cut_in_unit)
-    high = nm(transmittance_range.cut_out, transmittance_range.cut_out_unit)
-    if low is None or high is None:
-        return None
-    return SpectrumInput(min=low, max=high)
-
-
-def _source_element(source: Any, index: int) -> tuple[OpticalElementInput, dict[str, Any]]:
-    """One emitter, and the state slots it was run with.
-
-    A laser without a wavelength cannot be a ``LaserElementInput``: ``nominal_wavelength``
-    is the member's one required field. Rather than invent one, such a source is modelled
-    as a lamp — which says less, and says nothing false.
-    """
-    element_id = f"source-{index}"
-    label = (
-        " ".join(
-            p
-            for p in (text(source.manufacturer), text(source.model), text(source.id))
-            if p
-        )
-        or f"Light source {index}"
-    )
-    ports = [_port("out", "output", PortRole.OUTPUT)]
-    wavelength = nm(
-        getattr(source, "wavelength", None), getattr(source, "wavelength_unit", None)
-    )
-
-    if wavelength is not None:
-        return LaserElementInput(
-            id=element_id,
-            label=label,
-            manufacturer=text(source.manufacturer),
-            model=text(source.model),
-            serial_number=text(source.serial_number),
-            nominal_wavelength=wavelength,
-            channel=ChannelKind.FREE_SPACE,
-            laser_medium=text(getattr(source, "laser_medium", None)),
-            pulse_kind=PULSE_KIND_BY_OME.get(text(getattr(source, "pulse", None)) or ""),
-            repetition_rate=qty(
-                getattr(source, "repetition_rate", None),
-                getattr(source, "repetition_rate_unit", None),
-                "Hz",
-            ),
-            has_pockels_cell=getattr(source, "pockel_cell", None),
-            ports=ports,
-        ), {
-            "power": qty(
-                getattr(source, "power", None),
-                getattr(source, "power_unit", None),
-                "mW",
-            ),
-        }
-
-    return LampElementInput(
-        id=element_id,
-        label=label,
-        manufacturer=text(source.manufacturer),
-        model=text(source.model),
-        serial_number=text(source.serial_number),
-        channel=ChannelKind.FREE_SPACE,
-        lamp_type=text(getattr(source, "type", None)) or type(source).__name__,
-        ports=ports,
-    ), {}
-
-
-def channel_optikit(
-    channel: Any,
-    index: int,
-    label: str,
-    instrument: Any | None,
-) -> OptikitStateInput | None:
-    """The hardware state of one channel.
-
-    No stage and no temperature: those are stack facts and already sit on the origin
-    anchor. Repeating them here would be a second copy that can only drift.
-    """
-    detector_settings = getattr(channel, "detector_settings", None)
-    detector = find_detector(instrument, channel)
-    source_settings = getattr(channel, "light_source_settings", None)
-
-    colour = getattr(channel, "color", None)
-    colour_hex = None
-    if colour is not None:
-        try:
-            colour_hex = "#{:02X}{:02X}{:02X}".format(*colour.as_rgb_tuple()[:3])
-        except Exception:
-            colour_hex = text(colour)
-
-    state_devices = devices(
-        device(
-            f"channel-{index}",
-            "channel",
-            setting("channel-id", string=text(channel.id)),
-            setting("name", string=text(channel.name) or label),
-            setting("fluor", string=text(channel.fluor)),
-            # The colour OME assigns this channel, kept as a fact independently of what
-            # is drawn with it. `channel_color` turns it into the layer's transfer
-            # function, but that is a rendering decision and can be overridden; this is
-            # what the file said.
-            setting("color", string=colour_hex),
-            setting("illumination-type", string=text(channel.illumination_type)),
-            setting("acquisition-mode", string=text(channel.acquisition_mode)),
-            setting("contrast-method", string=text(channel.contrast_method)),
-            setting(
-                "excitation-wavelength",
-                quantity=nm(
-                    channel.excitation_wavelength, channel.excitation_wavelength_unit
-                ),
-            ),
-            setting(
-                "emission-wavelength",
-                quantity=nm(
-                    channel.emission_wavelength, channel.emission_wavelength_unit
-                ),
-            ),
-            setting("nd-filter", number=channel.nd_filter),
-            setting("pockel-cell-setting", number=channel.pockel_cell_setting),
-            setting("samples-per-pixel", number=channel.samples_per_pixel),
-            setting(
-                "pinhole-size",
-                quantity=um(channel.pinhole_size, channel.pinhole_size_unit),
-            ),
-        ),
-        device(
-            f"detector-{index}",
-            "detector",
-            setting("detector-id", string=text(getattr(detector_settings, "id", None))),
-            setting("model", string=text(getattr(detector, "model", None))),
-            setting(
-                "manufacturer", string=text(getattr(detector, "manufacturer", None))
-            ),
-            setting(
-                "serial-number", string=text(getattr(detector, "serial_number", None))
-            ),
-            setting("detector-type", string=text(getattr(detector, "type", None))),
-            setting(
-                "gain",
-                number=getattr(detector_settings, "gain", None)
-                if getattr(detector_settings, "gain", None) is not None
-                else getattr(detector, "gain", None),
-            ),
-            setting(
-                "voltage",
-                quantity=qty(
-                    getattr(detector_settings, "voltage", None),
-                    getattr(detector_settings, "voltage_unit", None),
-                    "V",
-                ),
-            ),
-            setting("offset", number=getattr(detector_settings, "offset", None)),
-            setting("zoom", number=getattr(detector_settings, "zoom", None)),
-            setting(
-                "read-out-rate",
-                quantity=qty(
-                    getattr(detector_settings, "read_out_rate", None),
-                    getattr(detector_settings, "read_out_rate_unit", None),
-                    "MHz",
-                ),
-            ),
-            setting(
-                "binning", string=text(getattr(detector_settings, "binning", None))
-            ),
-            setting(
-                "amplification-gain",
-                number=getattr(detector, "amplification_gain", None),
-            ),
-        ),
-        device(
-            f"light-source-{index}",
-            "light-source",
-            setting("source-id", string=text(getattr(source_settings, "id", None))),
-            setting(
-                "attenuation", number=getattr(source_settings, "attenuation", None)
-            ),
-            setting(
-                "wavelength",
-                quantity=nm(
-                    getattr(source_settings, "wavelength", None),
-                    getattr(source_settings, "wavelength_unit", None),
-                ),
-            ),
-        ),
-    )
-
-    if not state_devices:
-        return None
-    return OptikitStateInput(devices=state_devices)
-
-
-def channel_instrument(
-    channel: Any,
-    image: Any | None,
-    instrument: Any | None,
-) -> OptikitStateInput | None:
-    """The instrument one channel went through, and how it was set, as far as OME says.
-
-    Built through one `InstrumentPath`, so no edge names a port its element lacks and no
-    state an element the graph lacks.
-    """
-    if instrument is None or image is None:
-        return None
-
-    light_path = getattr(channel, "light_path", None)
-    objective = find_objective(instrument, image)
-    detector = find_detector(instrument, channel)
-    sources = channel_sources(instrument, channel)
-    excitation = resolve_filters(
-        instrument, getattr(light_path, "excitation_filters", [])
-    )
-    emission = resolve_filters(instrument, getattr(light_path, "emission_filters", []))
-    dichroic = resolve_dichroic(instrument, light_path)
-
-    emission_band = _band(emission[0].transmittance_range if emission else None) or (
-        SpectrumInput(
-            min=nm(channel.emission_wavelength, channel.emission_wavelength_unit),
-            max=nm(channel.emission_wavelength, channel.emission_wavelength_unit),
-        )
-        if channel.emission_wavelength is not None
-        else None
-    )
-
-    path = InstrumentPath("ome")
-    excitation_nm = nm(channel.excitation_wavelength, channel.excitation_wavelength_unit)
-    emission_nm = nm(channel.emission_wavelength, channel.emission_wavelength_unit)
-    excitation_beam = {
-        "wavelength": excitation_nm,
-        "mode_hint": text(channel.illumination_type),
-    }
-    emission_beam = {
-        "wavelength": emission_nm,
-        "mode_hint": text(channel.acquisition_mode),
-    }
-
-    # The immersion the excitation and emission cross at the objective's front lens.
-    immersion_medium = text(
-        getattr(getattr(image, "objective_settings", None), "medium", None)
-    )
-    immersion = immersion_medium.upper() if immersion_medium else "AIR"
-
-    # --- the excitation arm -------------------------------------------------
-    #
-    # One source needs no combiner at all; several get a beam splitter run backwards,
-    # with one declared input port each.
-    tail: tuple[str, str] | None = None
-
-    for index, source in enumerate(sources):
-        element, slots = _source_element(source, index)
-        path.add(element, **slots)
-
-    if len(sources) == 1:
-        tail = ("source-0", "out")
-    elif len(sources) > 1:
-        combiner_ports = [
-            _port(f"in-{i}", f"source {i}", PortRole.INPUT) for i in range(len(sources))
-        ]
-        combiner_ports.append(_port("out", "combined", PortRole.OUTPUT))
-        path.add(
-            BeamSplitterElementInput(
-                id="combiner",
-                label="Source combiner",
-                ports=combiner_ports,
-            )
-        )
-        for i in range(len(sources)):
-            path.hop((f"source-{i}", "out"), ("combiner", f"in-{i}"), excitation_beam)
-        tail = ("combiner", "out")
-
-    for index, filter_obj in enumerate(excitation):
-        element_id = f"ex-filter-{index}"
-        path.add(_filter(filter_obj, element_id, f"Excitation filter {index}"))
-        path.hop(tail, (element_id, "in"), excitation_beam)
-        tail = (element_id, "out")
-
-    if dichroic is not None:
-        path.add(
-            BeamSplitterElementInput(
-                id="dichroic",
-                label=text(dichroic.model) or text(dichroic.id) or "Dichroic",
-                manufacturer=text(dichroic.manufacturer),
-                model=text(dichroic.model),
-                serial_number=text(dichroic.serial_number),
-                # r_fraction / t_fraction are deliberately omitted: OME records neither,
-                # and a plausible number is still an invented one.
-                ports=[
-                    _port("ex-in", "excitation in", PortRole.INPUT),
-                    _port("ex-out", "excitation reflected", PortRole.OUTPUT),
-                    _port("det-in", "emission in", PortRole.INPUT),
-                    _port(
-                        "det-out",
-                        "emission transmitted",
-                        PortRole.OUTPUT,
-                        emission_band,
-                    ),
-                ],
-            )
-        )
-        path.hop(tail, ("dichroic", "ex-in"), excitation_beam)
-        tail = ("dichroic", "ex-out")
-
-    # --- the objective, the sample, and back --------------------------------
-    if objective is not None:
-        path.add(
-            ObjectiveElementInput(
-                id="objective",
-                label=text(objective.model) or text(objective.id) or "Objective",
-                brand=text(objective.manufacturer),
-                model=text(objective.model),
-                serial_number=text(objective.serial_number),
-                magnification=objective.nominal_magnification
-                or objective.calibrated_magnification,
-                numerical_aperture=objective.lens_na,
-                working_distance=um(
-                    objective.working_distance, objective.working_distance_unit
-                ),
-                immersion_medium=IMMERSION_BY_OME.get(text(objective.immersion) or ""),
-                iris=objective.iris,
-                ports=[
-                    _port("illum-in", "excitation in", PortRole.INPUT),
-                    _port("illum-out", "excitation to sample", PortRole.OUTPUT),
-                    _port("det-in", "fluorescence in", PortRole.INPUT),
-                    _port("det-out", "fluorescence out", PortRole.OUTPUT),
-                ],
-            )
-        )
-        path.hop(tail, ("objective", "illum-in"), excitation_beam)
-        tail = ("objective", "illum-out")
-
-    path.add(
-        SampleElementInput(
-            id="sample",
-            label="Sample",
-            ports=[
-                _port("illum-in", "illuminated volume", PortRole.INPUT),
-                _port("em-out", "fluorescence", PortRole.OUTPUT, emission_band),
-            ],
-        )
-    )
-    path.hop(tail, ("sample", "illum-in"), excitation_beam, immersion)
-    tail = ("sample", "em-out")
-
-    if objective is not None:
-        path.hop(tail, ("objective", "det-in"), emission_beam, immersion)
-        tail = ("objective", "det-out")
-
-    if dichroic is not None:
-        path.hop(tail, ("dichroic", "det-in"), emission_beam)
-        tail = ("dichroic", "det-out")
-
-    if channel.pinhole_size is not None:
-        path.add(
-            PinholeElementInput(id="pinhole", label="Confocal pinhole", ports=_in_out()),
-            diameter=um(channel.pinhole_size, channel.pinhole_size_unit),
-        )
-        path.hop(tail, ("pinhole", "in"), emission_beam)
-        tail = ("pinhole", "out")
-
-    for index, filter_obj in enumerate(emission):
-        element_id = f"em-filter-{index}"
-        path.add(_filter(filter_obj, element_id, f"Emission filter {index}"))
-        path.hop(tail, (element_id, "in"), emission_beam)
-        tail = (element_id, "out")
-
-    if detector is not None:
-        # This channel's gain goes into its state; the detector element is hardware only.
-        detector_settings = channel.detector_settings
-        gain = getattr(detector_settings, "gain", None)
-        if gain is None:
-            gain = detector.gain
-        path.add(
-            DetectorElementInput(
-                id="detector",
-                label=text(detector.model) or text(detector.id) or "Detector",
-                manufacturer=text(detector.manufacturer),
-                model=text(detector.model),
-                serial_number=text(detector.serial_number),
-                ports=[_port("in", "sensor", PortRole.INPUT)],
-            ),
-            setting("amplification-gain-db", number=detector.amplification_gain),
-            gain=gain,
-            offset=getattr(detector_settings, "offset", None),
-        )
-        path.hop(tail, ("detector", "in"), emission_beam)
-
-    spectrum = (
-        ChannelSpectrumInput(
-            excitation=excitation_nm,
-            emission=emission_nm,
-            detection=emission_band,
-        )
-        if excitation_nm or emission_nm or emission_band
-        else None
-    )
-    # A graph of one sample and no path says nothing the anchor's label does not.
-    return path.state(channel=spectrum)
-
-
-def channel_microscope(
-    channel: Any,
-    index: int,
-    label: str,
-    image: Any | None,
-    instrument: Any | None,
-) -> OptikitStateInput | None:
-    """The channel anchor's whole microscope state: devices, instrument and settings."""
-    return merge_states(
-        channel_optikit(channel, index, label, instrument),
-        channel_instrument(channel, image, instrument),
-    )
-
-
-def _filter(filter_obj: Any, element_id: str, fallback: str) -> FilterElementInput:
-    return FilterElementInput(
-        id=element_id,
-        label=text(filter_obj.model) or text(filter_obj.id) or fallback,
-        manufacturer=text(filter_obj.manufacturer),
-        model=text(filter_obj.model),
-        serial_number=text(filter_obj.serial_number),
-        filter_kind=FILTER_KIND_BY_OME.get(text(filter_obj.type) or ""),
-        transmittance=getattr(filter_obj.transmittance_range, "transmittance", None),
-        description=text(getattr(filter_obj, "filter_wheel", None)),
-        ports=_in_out(_band(filter_obj.transmittance_range)),
-    )
+    found = [s for s in instrument.filter_sets if s.id == ref.id]
+    return found[0] if found else None

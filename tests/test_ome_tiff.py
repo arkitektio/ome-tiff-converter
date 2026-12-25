@@ -6,6 +6,7 @@ it is asked to do instead of reaching a server.
 """
 
 import datetime
+import json
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,7 +18,6 @@ import tifffile
 import app as M
 from ome_tiff import (
     Unreadable,
-    acquisition_windows,
     match_series,
     plane_positions,
     read_calibration,
@@ -235,47 +235,6 @@ def test_a_skipped_image_does_not_shift_the_others(tmp_path):
         assert int(np.asarray(M.series_array(second.series)).max()) == 2
 
 
-def test_a_zoned_acquisition_date_states_windows(tmp_path):
-    path = write(
-        tmp_path / "timed.ome.tif",
-        (
-            np.zeros((3, 8, 8), np.uint8),
-            {"axes": "TYX", "Plane": {"DeltaT": [0.0, 1.5, 4.0], "DeltaTUnit": ["s"] * 3}},
-        ),
-    )
-    rewrite_xml(
-        path,
-        lambda xml: xml.replace(
-            '<Pixels', '<AcquisitionDate>2026-03-01T10:00:00+01:00</AcquisitionDate><Pixels', 1
-        ),
-    )
-    tif, ome = opened(path)
-    with tif:
-        whole, per_t, note = acquisition_windows(ome.images[0], 3)
-    start = datetime.datetime(2026, 3, 1, 9, 0, tzinfo=datetime.UTC)
-    assert note is None
-    assert (whole.start, whole.end) == (start, start + datetime.timedelta(seconds=4))
-    assert [(t, w.start) for t, w in per_t] == [
-        (0, start),
-        (1, start + datetime.timedelta(seconds=1.5)),
-        (2, start + datetime.timedelta(seconds=4)),
-    ]
-
-
-def test_a_local_acquisition_date_states_no_window(tmp_path):
-    path = write(tmp_path / "local.ome.tif", (np.zeros((8, 8), np.uint8), {"axes": "YX"}))
-    rewrite_xml(
-        path,
-        lambda xml: xml.replace(
-            '<Pixels', '<AcquisitionDate>2026-03-01T10:00:00</AcquisitionDate><Pixels', 1
-        ),
-    )
-    tif, ome = opened(path)
-    with tif:
-        whole, per_t, note = acquisition_windows(ome.images[0], 1)
-    assert whole is None and per_t == [] and "time zone" in note
-
-
 # --- the whole action -----------------------------------------------------------------
 
 
@@ -297,6 +256,13 @@ class Dataset:
         return SimpleNamespace(id=f"{self.name}|{pins}")
 
 
+def blocks(block):
+    """A recording's blocks, the outermost first."""
+    yield block
+    for inner in getattr(block, "do", None) or ():
+        yield from blocks(inner)
+
+
 class Recorder:
     """The Mikro client, as far as the action uses it: every call recorded."""
 
@@ -304,13 +270,16 @@ class Recorder:
         self.calls = []
         self.datasets = []
 
-    def create_array_dataset(self, *, data, scales, name, axes, anchors, source_files):
+    def create_array_dataset(
+        self, *, data, scales, name, axes, anchors, source_files, **how
+    ):
         # Read every level, as an upload would: a lazy read that fails, fails here.
         values = np.asarray(data)
         for level in scales:
             np.asarray(level.data if hasattr(level, "data") else level)
         dataset = Dataset(name, values, tuple(str(d) for d in data.dims))
         dataset.anchors, dataset.source_files = anchors, source_files
+        dataset.how = SimpleNamespace(**how)
         self.datasets.append(dataset)
         return dataset
 
@@ -466,7 +435,7 @@ def test_one_z_for_every_plane_does_not_place_the_stack(tmp_path):
     assert (at.x_um, at.y_um, at.z_um, at.focus_um) == (10.0, 20.0, None, 42.0)
 
 
-def test_a_time_series_states_its_windows_on_the_dataset(tmp_path, monkeypatch):
+def test_a_time_series_says_when_each_timepoint_began(tmp_path, monkeypatch):
     path = write(
         tmp_path / "timed.ome.tif",
         (
@@ -482,12 +451,79 @@ def test_a_time_series_states_its_windows_on_the_dataset(tmp_path, monkeypatch):
     )
     (tmp_path / "scratch").mkdir()
     [dataset], _, _ = run_action(tmp_path / "scratch", monkeypatch, path)
-    image = dataset.anchors[0]
-    start = datetime.datetime(2026, 3, 1, 9, 0, tzinfo=datetime.UTC)
-    assert image.acquisition_window.start == start
-    assert image.acquisition_window.end == start + datetime.timedelta(seconds=4)
-    timepoints = [a for a in dataset.anchors if a.axis_anchors and a.axis_anchors[0].axis == "t"]
-    assert [a.axis_anchors[0].value for a in timepoints] == [0, 1, 2]
+    assert dataset.how.started_at == datetime.datetime(2026, 3, 1, 9, 0, tzinfo=datetime.UTC)
+    [loop] = [b for b in blocks(dataset.how.recording) if b.kind == "LOOP"]
+    assert [cut.axis for cut in loop.over] == ["t"]
+    assert (loop.starts.numbers, loop.starts.unit) == ((0.0, 1.5, 4.0), "s")
+    # Said once, of the dataset, and not a second time on anchors.
+    assert all(a.acquisition_window is None and a.microscope is None for a in dataset.anchors)
+
+
+def test_a_local_date_is_no_start(tmp_path, monkeypatch):
+    path = write(tmp_path / "local.ome.tif", (np.zeros((8, 8), np.uint8), {"axes": "YX"}))
+    rewrite_xml(
+        path,
+        lambda xml: xml.replace(
+            '<Pixels', '<AcquisitionDate>2026-03-01T10:00:00</AcquisitionDate><Pixels', 1
+        ),
+    )
+    (tmp_path / "scratch").mkdir()
+    [dataset], _, _ = run_action(tmp_path / "scratch", monkeypatch, path)
+    assert dataset.how.started_at is None
+    record = json.loads(dataset.anchors[0].ome_metadata.metadata_string)
+    assert "time zone" in record["time_note"]
+    assert record["ome"]["images"][0]["acquisition_date"] == "2026-03-01T10:00:00"
+
+
+def test_a_stack_recorded_top_down_runs_the_other_way(tmp_path, monkeypatch):
+    """Its planes are turned over with their positions and their times."""
+    where = positions(3, 10, 20, [30, 20, 10])
+    path = write(
+        tmp_path / "down.ome.tif",
+        (
+            np.zeros((3, 8, 8), np.uint8),
+            {
+                "axes": "ZYX",
+                "PhysicalSizeX": 1.0,
+                "PhysicalSizeY": 1.0,
+                "PhysicalSizeZ": 10.0,
+                "Plane": where | {"DeltaT": [0.0, 1.0, 2.0], "DeltaTUnit": ["s"] * 3},
+            },
+        ),
+    )
+    (tmp_path / "scratch").mkdir()
+    [dataset], _, _ = run_action(tmp_path / "scratch", monkeypatch, path)
+    stage = dataset.how.recording.settings[0]
+    assert (stage.part, stage.z.start.to_pint_string(), stage.z.step.to_pint_string()) == (
+        "stage", "10 µm", "10 µm",
+    )
+    [loop] = [b for b in blocks(dataset.how.recording) if b.kind == "LOOP"]
+    assert loop.starts.numbers == (2.0, 1.0, 0.0)
+    record = json.loads(dataset.anchors[0].ome_metadata.metadata_string)
+    assert (record["z_order"], record["position_convention"]) == (
+        "reversed from top-down", "first pixel",
+    )
+
+
+def test_every_colour_picture_is_recorded_as_its_own_channel(tmp_path, monkeypatch):
+    path = write(
+        tmp_path / "pictures.ome.tif",
+        (
+            np.zeros((2, 8, 8, 3), np.uint8),
+            {
+                "axes": "CYXS",
+                "Channel": {"Name": ["dark", "bright"]},
+                "Plane": {"ExposureTime": [0.5, 0.25], "ExposureTimeUnit": ["s"] * 2,
+                          "TheC": [0, 1]},
+            },
+        ),
+        photometric="rgb",
+    )
+    (tmp_path / "scratch").mkdir()
+    returned, _, _ = run_action(tmp_path / "scratch", monkeypatch, path)
+    reads = [b for d in returned for b in blocks(d.how.recording) if b.kind == "READ"]
+    assert [read.duration.quantity.to("s").magnitude for read in reads] == [0.5, 0.25]
+    assert [(read.gives, read.into) for read in reads] == [(("c",), None)] * 2
 
 
 def test_a_big_endian_file_uploads_its_values(tmp_path, monkeypatch):
@@ -518,7 +554,12 @@ def test_a_plain_greyscale_tiff_converts_uncalibrated(tmp_path, monkeypatch):
     [source_file] = dataset.source_files
     assert source_file.series_identifier == "Series:0"
     image_anchor = dataset.anchors[0]
-    assert image_anchor.ome_metadata is None
+    assert image_anchor.ome_metadata is None and image_anchor.microscope is None
+    record = json.loads(image_anchor.acquisition_metadata.metadata_string)
+    assert (record["format"], record["source_file"]) == ("tiff", "plain.tif")
+    assert record["sizes"] == {"c": 1, "y": 32, "x": 48}
+    # Its header says nothing of how it came to be, and so neither does the dataset.
+    assert set(vars(dataset.how).values()) == {None}
     assert [a.label.label for a in dataset.anchors if a.label is not None] == ["Channel 0"]
     assert sum(1 for name, _ in mikro.calls if name == "create_intensity_layer") == 1
     assert sum(1 for name, _ in mikro.calls if name == "create_scene_snapshot") == 1

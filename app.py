@@ -12,9 +12,9 @@ read as written rather than re-derived. See `ome_tiff` for how series and Images
 paired, and what is refused.
 
 Everything the file says about an image is pinned to a *coordinate*: facts true of the
-whole image (its OME record, the microscope, the objective, the stage, the environment,
-when it was acquired) hang off the anchor that pins no axis; facts true of one channel
-(its histogram, name, fluor, detector, light path) hang off that channel's anchor.
+whole image (its OME record) hang off the anchor that pins no axis; facts true of one
+channel (its histogram, its name) hang off that channel's anchor. What it was recorded with
+and how is said once, of the dataset (`ome_recording`).
 Physical scale is an edge, not a property. An image shares the file's micrometer world
 only where its Planes say where it sits along EVERY spatial axis it has: x and y from the
 first plane's position, and z for a stack from every plane's (`world_offsets`).
@@ -52,7 +52,7 @@ import xarray as xr
 from arkitekt import App, DescriptorOperator, Requires, Task, run
 from mikro import Mikro, build_pyramid, canonical, scales_from, space_3d
 from mikro.api.schema import (
-    AcquisitionWindowInput,
+    AcquisitionMetadataInput,
     ArrayDataset,
     AxisAnchorInput,
     AxisType,
@@ -62,13 +62,11 @@ from mikro.api.schema import (
     File,
     LabelInput,
     OmeMetadataInput,
-    OptikitStateInput,
     PlacementValidity,
     PreferredView,
     ProjectionMode,
     Scene,
     SourceFileInput,
-    StageStateInput,
     ValueHistogramInput,
     ValueRelation,
 )
@@ -82,34 +80,27 @@ from mikro.inputs.render import (
 )
 from mikro.pyramid import axes_for
 
-from converter_metadata import device, devices, merge_states, setting, text
 from logos import declare_logos, logo_of
 from ome_metadata import (
     COLOR_BY_EMISSION,
     FAR_RED,
-    channel_instrument,
-    channel_optikit,
     find_instrument,
-    find_objective,
     ome_rgba,
-    qty,
     to_micrometer,
-    um,
-    unit_symbol,
 )
+from ome_recording import Recorded, recorded
 from ome_tiff import (
     POSITION_CONVENTION,
     Calibration,
     OmeImage,
     PlanePositions,
     Unreadable,
-    Window,
-    acquisition_windows,
     image_footprint,
     plane_positions,
     read_calibration,
     read_images,
 )
+from recorded import text
 
 logger = logging.getLogger(__name__)
 
@@ -121,8 +112,9 @@ app = App(
     __version__,
     description=(
         "Converts OME-TIFF files into mikro datasets natively, one per OME Image, with "
-        "their OME metadata: channels, instrument, light path, stage positions and "
-        "plane times. Plain TIFFs without OME-XML convert too, one dataset per series."
+        "their OME metadata and how they were recorded: instrument, channels, stage "
+        "positions and plane times. Plain TIFFs without OME-XML convert too, one dataset "
+        "per series."
     ),
     author="jhnnsrs",
 )
@@ -407,21 +399,21 @@ def world_offsets(
 # ---------------------------------------------------------------------------
 
 
-def acquisition_window(window: Window | None) -> AcquisitionWindowInput | None:
-    if window is None:
-        return None
-    return AcquisitionWindowInput(start=window.start, end=window.end)
-
-
 def image_record(
-    file: File, item: OmeImage, instrument: Any | None, rgb_channel: int | None
+    file: File,
+    item: OmeImage,
+    instrument: Any | None,
+    rgb_channel: int | None,
+    positions: PlanePositions,
+    scale_note: str | None,
 ) -> str:
     """The OME record of this one image, as the JSON string the anchor takes.
 
     Reduced to this Image and its instrument rather than the whole file's document: a
     96-well plate would otherwise carry 96 copies of it, and the reduced document is the
     one that is actually true of this dataset. Wrapped with where it came from, so the
-    blob is a complete record even when read on its own.
+    blob is a complete record even when read on its own, and with what the converter had to
+    assume or turn over, which no recording says.
     """
     from ome_types.model import OME
 
@@ -434,6 +426,19 @@ def image_record(
     }
     if rgb_channel is not None:
         payload["channel"] = rgb_channel
+    date = getattr(item.image, "acquisition_date", None)
+    notes = {
+        "scale_note": scale_note,
+        "time_note": "AcquisitionDate states no time zone; no start is stated"
+        if date is not None and date.utcoffset() is None
+        else None,
+        "z_order": "reversed from top-down" if positions.descending else None,
+        # Only where there is a position to read it by.
+        "position_convention": POSITION_CONVENTION
+        if positions.x_um is not None or positions.y_um is not None
+        else None,
+    }
+    payload |= {name: note for name, note in notes.items() if note is not None}
     try:
         reduced = OME(
             images=[item.image],
@@ -448,231 +453,35 @@ def image_record(
     return json.dumps(payload)
 
 
-def series_optikit(
-    file: File,
-    item: OmeImage,
-    instrument: Any | None,
-    positions: PlanePositions,
-    data: xr.DataArray,
-    scale_note: str | None,
-    time_note: str | None,
-) -> OptikitStateInput | None:
-    """The hardware state of the whole image: what the OME record says of the
-    microscope, the objective, the environment and the stage, and of the run itself."""
-    image = item.image
-    pixels = image.pixels
-    planes = list(pixels.planes)
-    first = planes[0] if planes else None
-    env = getattr(image, "imaging_environment", None)
-    microscope = getattr(instrument, "microscope", None) if instrument else None
-    objective_settings = getattr(image, "objective_settings", None)
-    objective = find_objective(instrument, image)
-
-    stage = None
-    x = f"{positions.x_um:g} um" if positions.x_um is not None else None
-    y = f"{positions.y_um:g} um" if positions.y_um is not None else None
-    z = f"{positions.focus_um:g} um" if positions.focus_um is not None else None
-    if any((x, y, z)):
-        # State what is known, and leave the rest unstated rather than at 0.
-        stage = StageStateInput(x=x, y=y, z=z)
-
-    temperature = None
-    if env is not None:
-        temperature = qty(env.temperature, env.temperature_unit, "degC")
-
-    def verbatim(axis: str) -> str | None:
-        """A plane position that is not a length — OME's default unit, ``reference
-        frame``, is not — kept as the microscope wrote it, but never placed."""
-        if first is None:
-            return None
-        value = getattr(first, f"position_{axis}")
-        unit = getattr(first, f"position_{axis}_unit")
-        if value is None or to_micrometer(value, unit) is not None:
-            return None
-        return f"{value:g} {unit_symbol(unit)}"
-
-    state_devices = devices(
-        device(
-            "microscope",
-            "microscope",
-            setting("instrument-id", string=text(getattr(instrument, "id", None))),
-            setting("manufacturer", string=text(getattr(microscope, "manufacturer", None))),
-            setting("model", string=text(getattr(microscope, "model", None))),
-            setting("serial-number", string=text(getattr(microscope, "serial_number", None))),
-            setting("type", string=text(getattr(microscope, "type", None))),
-        ),
-        # The run itself. The only home the source file's identity has, so `source-file`
-        # and `source-file-id` are load-bearing rather than decorative.
-        device(
-            "acquisition",
-            "software",
-            setting("source-file", string=file.name),
-            setting("source-file-id", string=str(file.id)),
-            setting("image-index", number=float(item.index)),
-            setting("image-id", string=item.id),
-            setting("image-name", string=item.name),
-            setting("image-description", string=text(image.description)),
-            setting(
-                "acquisition-date",
-                string=image.acquisition_date.isoformat() if image.acquisition_date else None,
-            ),
-            setting("time-note", string=time_note),
-            setting("dimension-order", string=text(pixels.dimension_order)),
-            setting("pixel-type", string=str(data.dtype)),
-            setting("significant-bits", number=pixels.significant_bits),
-            *(setting(f"size-{axis}", number=float(size)) for axis, size in data.sizes.items()),
-            setting(
-                "physical-size-x",
-                quantity=um(pixels.physical_size_x, pixels.physical_size_x_unit),
-            ),
-            setting(
-                "physical-size-y",
-                quantity=um(pixels.physical_size_y, pixels.physical_size_y_unit),
-            ),
-            setting(
-                "physical-size-z",
-                quantity=um(pixels.physical_size_z, pixels.physical_size_z_unit)
-                if "z" in data.dims
-                else None,
-            ),
-            setting(
-                "time-increment",
-                quantity=qty(pixels.time_increment, pixels.time_increment_unit, "s"),
-            ),
-            setting("z-order", string="reversed from top-down" if positions.descending else None),
-            setting(
-                "stack-bottom",
-                quantity=f"{positions.bottom_um:g} um"
-                if positions.bottom_um is not None and "z" in data.dims
-                else None,
-            ),
-            # Says out loud what the registration had to assume. There is no way to
-            # express "unknown" through a BY_DIMENSION edge.
-            setting("scale-note", string=scale_note),
-        ),
-        device(
-            "objective",
-            "objective",
-            setting("model", string=text(getattr(objective, "model", None))),
-            setting("manufacturer", string=text(getattr(objective, "manufacturer", None))),
-            setting(
-                "magnification",
-                number=getattr(objective, "nominal_magnification", None)
-                or getattr(objective, "calibrated_magnification", None),
-            ),
-            setting("numerical-aperture", number=getattr(objective, "lens_na", None)),
-            setting(
-                "working-distance",
-                quantity=um(
-                    getattr(objective, "working_distance", None),
-                    getattr(objective, "working_distance_unit", None),
-                ),
-            ),
-            setting("immersion", string=text(getattr(objective, "immersion", None))),
-            setting("correction", string=text(getattr(objective, "correction", None))),
-            setting(
-                "correction-collar",
-                number=getattr(objective_settings, "correction_collar", None),
-            ),
-            setting("medium", string=text(getattr(objective_settings, "medium", None))),
-            setting(
-                "refractive-index",
-                number=getattr(objective_settings, "refractive_index", None),
-            ),
-        ),
-        device(
-            "environment",
-            "environment",
-            setting(
-                "air-pressure",
-                quantity=qty(
-                    getattr(env, "air_pressure", None),
-                    getattr(env, "air_pressure_unit", None),
-                    "hPa",
-                ),
-            ),
-            setting("humidity", number=getattr(env, "humidity", None)),
-            setting("co2-percent", number=getattr(env, "co2_percent", None)),
-        ),
-        device(
-            "stage",
-            "stage",
-            # Only where there is a position to read it by.
-            setting(
-                "position-convention",
-                string=POSITION_CONVENTION
-                if positions.x_um is not None or positions.y_um is not None
-                else None,
-            ),
-            setting("position-x", string=verbatim("x")),
-            setting("position-y", string=verbatim("y")),
-            setting("position-z", string=verbatim("z")),
-        ),
-        device(
-            "timing",
-            "acquisition",
-            setting("plane-count", number=float(len(planes)) if planes else None),
-            setting(
-                "exposure-time",
-                quantity=qty(first.exposure_time, first.exposure_time_unit, "s")
-                if first is not None
-                else None,
-            ),
-        ),
-    )
-
-    if stage is None and temperature is None and not state_devices:
-        return None
-    return OptikitStateInput(stage=stage, temperature=temperature, devices=state_devices)
-
-
-def plain_optikit(
+def plain_record(
     file: File,
     item: OmeImage,
     calibration: Calibration,
     data: xr.DataArray,
     scale_note: str | None,
-) -> OptikitStateInput | None:
-    """The record of a series of a TIFF without OME-XML: where it came from and what its
-    header says, and nothing about an instrument it does not name."""
+) -> str:
+    """The record of a series of a TIFF without OME-XML, as the JSON string the anchor takes:
+    where it came from and what its header says. It names no instrument and says of no
+    recording, and so neither does the dataset."""
     series = item.series
-    state_devices = devices(
-        device(
-            "acquisition",
-            "software",
-            setting("source-file", string=file.name),
-            setting("source-file-id", string=str(file.id)),
-            setting("image-index", number=float(item.index)),
-            setting("image-id", string=item.id),
-            setting("image-name", string=item.name),
-            setting("tiff-series-kind", string=text(getattr(series, "kind", None))),
-            setting("tiff-axes", string=text(getattr(series, "axes", None))),
-            setting("pixel-type", string=str(data.dtype)),
-            setting(
-                "stored-pixel-type",
-                string=str(series.dtype) if series.dtype != data.dtype else None,
-            ),
-            *(setting(f"size-{axis}", number=float(size)) for axis, size in data.sizes.items()),
-            setting(
-                "physical-size-x",
-                quantity=f"{calibration.x_um:g} um" if calibration.x_um is not None else None,
-            ),
-            setting(
-                "physical-size-y",
-                quantity=f"{calibration.y_um:g} um" if calibration.y_um is not None else None,
-            ),
-            setting(
-                "physical-size-z",
-                quantity=f"{calibration.z_um:g} um"
-                if calibration.z_um is not None and "z" in data.dims
-                else None,
-            ),
-            setting("scale-note", string=scale_note),
-        ),
-    )
-    if not state_devices:
-        return None
-    return OptikitStateInput(devices=state_devices)
+    said = {
+        "format": "tiff",
+        "source_file": file.name,
+        "source_file_id": str(file.id),
+        "image_index": item.index,
+        "image_id": item.id,
+        "image_name": item.name,
+        "series_kind": text(getattr(series, "kind", None)),
+        "axes": text(getattr(series, "axes", None)),
+        "pixel_type": str(data.dtype),
+        "stored_pixel_type": str(series.dtype) if series.dtype != data.dtype else None,
+        "sizes": {str(axis): int(size) for axis, size in data.sizes.items()},
+        "physical_size_x_um": calibration.x_um,
+        "physical_size_y_um": calibration.y_um,
+        "physical_size_z_um": calibration.z_um if "z" in data.dims else None,
+        "scale_note": scale_note,
+    }
+    return json.dumps({name: value for name, value in said.items() if value is not None})
 
 
 def channel_label(channel: Any | None, index: int, implicit_rgb: bool) -> str:
@@ -730,7 +539,6 @@ class ChannelSpec:
     color: tuple[int, int, int, int]
     histogram: ValueHistogramInput
     clim: tuple[float, float]
-    ome: Any | None
 
 
 def display_window(shown: np.ndarray) -> tuple[float, float]:
@@ -759,7 +567,7 @@ def ome_channels(
     (`rgb_channel`): its samples are named as such, not after it. Otherwise the OME
     Channels describe the array's channels only where there is one per channel. A modulo
     annotation along C, for one, splits OME's channels into two axes, and indexing one
-    by the other would hang a channel's detector and light path on the wrong signal.
+    by the other would say of a signal that it went through another one's light path.
     """
     channels = list(image.pixels.channels)
     if rgb_channel is not None:
@@ -840,30 +648,19 @@ def channel_specs(
                 color=channel_color(channel, index, packed_samples, total),
                 histogram=ValueHistogramInput.from_array(values),
                 clim=display_window(shown),
-                ome=channel,
             )
         )
 
     return specs
 
 
-def channel_anchors(
-    specs: Sequence[ChannelSpec], image: Any, instrument: Any | None
-) -> list[CoordinateAnchorInput]:
-    """One anchor per channel: its contrast window, its identity, its optics."""
+def channel_anchors(specs: Sequence[ChannelSpec]) -> list[CoordinateAnchorInput]:
+    """One anchor per channel: its contrast window and its identity."""
     return [
         CoordinateAnchorInput(
             axis_anchors=(AxisAnchorInput(axis="c", value=spec.index),),
             value_histogram=spec.histogram,
             label=LabelInput(label=spec.label),
-            microscope=(
-                merge_states(
-                    channel_optikit(spec.ome, spec.index, spec.label, instrument),
-                    channel_instrument(spec.ome, image, instrument),
-                )
-                if spec.ome is not None
-                else None
-            ),
         )
         for spec in specs
     ]
@@ -1497,11 +1294,6 @@ def convert_image(
     scales = scales_from(pyramid, context.method)
 
     scale, scale_note = voxel_scale(planned.calibration, dims)
-    whole_window, timepoint_windows, time_note = (
-        acquisition_windows(image, data.sizes.get("t", 1))
-        if image is not None
-        else (None, [], None)
-    )
 
     channels = (
         ome_channels(image, data.sizes["c"], packed_samples, rgb_channel)
@@ -1526,18 +1318,33 @@ def convert_image(
         # A plain TIFF: there is no OME record to carry, only what its header says.
         image_anchor = CoordinateAnchorInput(
             axis_anchors=(),
-            microscope=plain_optikit(file, item, planned.calibration, data, scale_note),
+            acquisition_metadata=AcquisitionMetadataInput(
+                format="tiff",
+                metadata_string=plain_record(
+                    file, item, planned.calibration, data, scale_note
+                ),
+            ),
         )
+        how = Recorded()
     else:
         image_anchor = CoordinateAnchorInput(
             axis_anchors=(),
-            acquisition_window=acquisition_window(whole_window),
             ome_metadata=OmeMetadataInput(
-                metadata_string=image_record(file, item, instrument, rgb_channel)
+                metadata_string=image_record(
+                    file, item, instrument, rgb_channel, positions, scale_note
+                )
             ),
-            microscope=series_optikit(
-                file, item, instrument, positions, data, scale_note, time_note
-            ),
+        )
+        how = recorded(
+            dims,
+            {str(dim): int(size) for dim, size in data.sizes.items()},
+            image,
+            instrument,
+            # None for a channel the record does not describe.
+            channels or [None] * (1 if packed_samples else data.sizes["c"]),
+            packed=packed_samples,
+            channel_index=rgb_channel or 0,
+            turned=positions.descending,
         )
 
     dataset = mikro.create_array_dataset(
@@ -1551,16 +1358,12 @@ def convert_image(
             # No label on the image anchor: a label names a channel, and the image's name
             # is the dataset's.
             image_anchor,
-            *channel_anchors(specs, image, instrument),
-            # When each timepoint was taken: intervals a nominal increment cannot state.
-            *(
-                CoordinateAnchorInput(
-                    axis_anchors=(AxisAnchorInput(axis="t", value=index),),
-                    acquisition_window=acquisition_window(window),
-                )
-                for index, window in timepoint_windows
-            ),
+            *channel_anchors(specs),
         ],
+        recorded_with=how.recorded_with,
+        recording=how.recording,
+        started_at=how.started_at,
+        stated=how.stated,
         # The link back to the bytes these arrays were read out of: OME's own Image id
         # (and the colour picture of it), which survives a reader that lists them in
         # another order.

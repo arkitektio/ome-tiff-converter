@@ -19,21 +19,59 @@ and the OME-XML with [ome-types](https://pypi.org/project/ome-types/):
   OME-TIFF is read at its base, and the converter builds its own levels.
 - **The OME record.** Each image's own OME document (its Image and its Instrument) goes
   on the image anchor as `{"format": "ome-tiff", …}` in the anchor's metadata blob.
-  - The image anchor pins no axis, so it holds over the whole image. It carries the
-    microscope, the objective and its settings, the environment, the stage, and the
-    acquisition window.
-  - Each channel anchor gets its name, fluor, colour, wavelengths, detector and light
-    source settings, and a light path built from the Instrument
-    (`ome_metadata.py`, shared with `ome-converter`).
-  - A time series also states each timepoint's own window on its `{t: i}` anchor, from
-    `AcquisitionDate` plus each plane's `DeltaT`. This is done only when
-    `AcquisitionDate` names its time zone. A local time is recorded verbatim, and no
-    window is claimed for it.
+  - The image anchor pins no axis, so it holds over the whole image. Each channel anchor
+    gets its name and its histogram.
+  - What the image was recorded with, how and when is the dataset's
+    [recording](#recordings).
 - **OME-derived display.** Each channel is drawn in its OME colour. OME's default white
   is not a choice, so a white channel falls back to the colour its emission implies, and
   failing that to a palette. It opens on p1/p99 of what its layer shows.
 - **Tuned pyramids.** `levels=0` (the default) halves until the coarsest level is
   ≤ 512 px.
+
+## Recordings
+
+A dataset says once what it was recorded with and how, over all its axes:
+
+- **`recordedWith`** is the light path of all channels as one (`light_path.py`): the light
+  source, the filters and the dichroic, the objective, the sample on the stage, and back to
+  the detector. A part is there when a channel refers to it. The microscope's model and
+  serial number identify the whole.
+- **`recording`** is what was done, as blocks in blocks (`ome_recording.py`): loops over the
+  timepoints and planes, what was held meanwhile, and which detector read which channel for
+  how long.
+- **`startedAt`** is `AcquisitionDate` and the `DeltaT` of the first plane; the other planes'
+  are the `starts` of their loops. A date without a zone is not said, and OME has no word for
+  when an image was finished.
+
+OME has no word for the order of a run either, only the times of planes:
+
+| `DeltaT` of the planes | Blocks, from the outside in |
+|---|---|
+| one channel after the other, at every plane | timepoints and planes, channels in turn |
+| one channel's stack after the other's | timepoints, channels in turn, planes |
+| the same for all channels, or missing | timepoints and planes, channels in an UNKNOWN order |
+
+- **Only what the file states is there.** Which of several light sources lit a channel that
+  names none is not said. Neither is what a channel was read by when it names no detector.
+- **A camera reads the picture at once, a PMT or a photodiode one pixel after the other.** The
+  detector's type says which it was, else the channel's acquisition mode. Where neither does,
+  the read says no more than which channel it gave. A picture larger than any sensor is not said to
+  be one read.
+- **Parts that were changed between the channels** (the filters before the one camera all of
+  them name) are the slots of a changer.
+- **Claims** (`stated`) are what no part would show: the emission wavelength, an excitation
+  without a laser of that line, the exposure time of a scanned picture. On a part, they are a
+  light source's `Power`, which OME does not say the meaning of, and the calibrated
+  magnification of an objective.
+- **An attenuation** is what was taken away, so the intensity is the rest of it.
+- **A position that is no length** (OME's default unit, "reference frame") is left to the
+  record. So are the fluorophore, the contrast method and the correction of an objective.
+- **An image of which nothing but its axes is known** has no recording: an OME-TIFF is also
+  what segmentations and exports are kept in.
+
+The files that read this (`ome_metadata.py`, `light_path.py`, `ome_recording.py` and their
+test) are the same as in `ome-converter`.
 
 ## Plain TIFFs
 
@@ -49,9 +87,10 @@ its base) and its label. Only what the header says is recorded, and nothing is i
   series is staged in its own pixel grid. A calibrated one goes in a micrometer space of
   its own.
 - **Placement**: never. A plain TIFF records no stage position.
-- **The record**: the image anchor carries no OME metadata. Its `acquisition` device names
-  the source file, the series (`Series:<n>`, also the dataset's source link), tifffile's
-  series kind and axes, the pixel type and the sizes.
+- **The record**: the image anchor carries no OME metadata. Its acquisition metadata
+  (`format: "tiff"`) names the source file, the series (`Series:<n>`, also the dataset's
+  source link), tifffile's series kind and axes, the pixel type and the sizes. There is no
+  recording: the header names no instrument.
 - **Channels** are named `Channel <n>` (`Red`/`Green`/`Blue` for an 8-bit RGB pixel) and
   are coloured from the palette.
 
@@ -87,7 +126,7 @@ uncalibrated image is staged in its own pixel grid.
 - **x/y**: from the first plane's `PositionX`/`PositionY`. OME does not say whether that
   is the centre of the field or its first pixel. The converter reads it as the first
   pixel, as `ome-converter` does, so the same file lands in the same place through
-  either converter. The convention is recorded on the image anchor's `stage` device.
+  either converter. The convention is written beside the OME record (`position_convention`).
   A position in OME's default unit, `reference frame`, is not a length, and does not
   place the image. That is the common case.
 - **z**: a stack is placed at its lowest plane, and only when every plane of it records a

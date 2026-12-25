@@ -116,7 +116,6 @@ def fake_specs(n):
             # Deliberately not the histogram's p1/p99, so a check can tell which of the
             # two a layer was given.
             clim=(10.0 + i, 20.0 + i),
-            ome=None,
         )
         for i in range(n)
     ]
@@ -251,8 +250,8 @@ def test_a_preview_is_the_maximum_projection_in_each_channels_window():
     data[1, 2, 3, 3] = 15  # channel 1, halfway into its window
     level = xr.DataArray(data, dims=("c", "z", "y", "x"))
     specs = [
-        M.ChannelSpec(0, "a", (255, 0, 0, 255), None, (0.0, 20.0), None),
-        M.ChannelSpec(1, "b", (0, 255, 0, 255), None, (10.0, 20.0), None),
+        M.ChannelSpec(0, "a", (255, 0, 0, 255), None, (0.0, 20.0)),
+        M.ChannelSpec(1, "b", (0, 255, 0, 255), None, (10.0, 20.0)),
     ]
 
     rgb = M.render_preview(level, specs, implicit_rgb=False, side=4)
@@ -265,14 +264,14 @@ def test_a_preview_is_the_maximum_projection_in_each_channels_window():
 
 def test_a_preview_fits_its_side():
     level = xr.DataArray(np.zeros((1, 100, 50), dtype=np.uint8), dims=("c", "y", "x"))
-    specs = [M.ChannelSpec(0, "a", (255, 255, 255, 255), None, (0.0, 1.0), None)]
+    specs = [M.ChannelSpec(0, "a", (255, 255, 255, 255), None, (0.0, 1.0))]
     assert M.render_preview(level, specs, False, side=32).shape == (25, 13, 3)
 
 
 def test_an_rgba_previews_alpha_is_not_drawn():
     level = xr.DataArray(np.full((4, 2, 2), 255, dtype=np.uint8), dims=("c", "y", "x"))
     specs = [
-        M.ChannelSpec(i, "", M.channel_color(None, i, True, 4), None, (0.0, 255.0), None)
+        M.ChannelSpec(i, "", M.channel_color(None, i, True, 4), None, (0.0, 255.0))
         for i in range(4)
     ]
     assert tuple(M.render_preview(level, specs, True, side=2)[0, 0]) == (255, 255, 255)

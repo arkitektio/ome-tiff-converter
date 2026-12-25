@@ -27,43 +27,27 @@ it is uncalibrated, except where ImageJ states a length unit (`imagej_calibratio
 baseline ``XResolution`` is not read as a calibration: it is a print resolution, and
 72 dpi would claim 353 µm pixels.
 
-The rest reads where and when each Image was taken from its ``Plane`` records:
-`plane_positions` for the stage, `acquisition_windows` for the clock. OME does not say
-whether a plane position is the centre of the field or its first pixel. This converter
-reads it as the first pixel, as `ome-converter` does, so the same file lands in the same
-place through either converter.
+The rest reads where each Image was taken from its ``Plane`` records (`plane_positions`).
+OME does not say whether a plane position is the centre of the field or its first pixel.
+This converter reads it as the first pixel, as `ome-converter` does, so the same file lands
+in the same place through either converter. When each plane was taken is a part of the
+recording (`ome_recording`).
 """
 
 from __future__ import annotations
 
-import datetime
 import logging
 import os
 from dataclasses import dataclass
 from typing import Any
 
-from ome_metadata import to_micrometer, unit_symbol
+from ome_metadata import to_micrometer
 
 logger = logging.getLogger(__name__)
 
 # How the converter reads a plane's PositionX/Y. Recorded on every image, because OME
 # leaves it open and a reader of the dataset cannot tell from the numbers alone.
 POSITION_CONVENTION = "first pixel"
-
-# OME's time vocabulary, in seconds per unit. Anything absent is not read as a time.
-SECONDS_PER_TIME_UNIT: dict[str, float] = {
-    "d": 86400.0,
-    "h": 3600.0,
-    "min": 60.0,
-    "s": 1.0,
-    "ds": 1e-1,
-    "cs": 1e-2,
-    "ms": 1e-3,
-    "µs": 1e-6,
-    "us": 1e-6,
-    "ns": 1e-9,
-    "ps": 1e-12,
-}
 
 
 class Unreadable(ValueError):
@@ -488,58 +472,6 @@ def plane_positions(image: Any) -> PlanePositions:
         stack = None
 
     return PlanePositions(position(first, "x"), position(first, "y"), stack, position(first, "z"))
-
-
-def unit_seconds(value: Any, unit: Any) -> float | None:
-    """An OME time in seconds; OME's default unit for a time is the second."""
-    if value is None:
-        return None
-    symbol = unit_symbol(unit)
-    if symbol is None:
-        return float(value)
-    factor = SECONDS_PER_TIME_UNIT.get(symbol)
-    return None if factor is None else float(value) * factor
-
-
-@dataclass(frozen=True)
-class Window:
-    start: datetime.datetime
-    end: datetime.datetime
-
-
-def acquisition_windows(
-    image: Any, timepoints: int
-) -> tuple[Window | None, list[tuple[int, Window]], str | None]:
-    """When this Image was acquired: as a whole, per timepoint, and why not if not.
-
-    From its ``AcquisitionDate`` plus each plane's ``DeltaT``. The date has to say its
-    time zone: an xsd:dateTime may leave it out, and stamping UTC on a local time would
-    be off by hours. A date without a zone is still recorded verbatim, on the image
-    anchor, but states no window. With no DeltaT the window is the date alone.
-    """
-    date = getattr(image, "acquisition_date", None)
-    if date is None:
-        return None, [], None
-    if date.tzinfo is None or date.utcoffset() is None:
-        return None, [], "AcquisitionDate states no time zone; no acquisition window is stated"
-
-    deltas: dict[int, list[float]] = {}
-    for plane in image.pixels.planes:
-        seconds = unit_seconds(plane.delta_t, plane.delta_t_unit)
-        if seconds is not None:
-            deltas.setdefault(plane.the_t or 0, []).append(seconds)
-
-    def at(seconds: float) -> datetime.datetime:
-        return (date + datetime.timedelta(seconds=seconds)).astimezone(datetime.UTC)
-
-    every = [s for values in deltas.values() for s in values]
-    whole = Window(at(min(every)), at(max(every))) if every else Window(at(0.0), at(0.0))
-    per_t = (
-        [(t, Window(at(min(deltas[t])), at(max(deltas[t])))) for t in sorted(deltas) if t < timepoints]
-        if timepoints > 1
-        else []
-    )
-    return whole, per_t, None
 
 
 def image_footprint(
