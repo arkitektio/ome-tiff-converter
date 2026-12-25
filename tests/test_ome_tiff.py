@@ -293,6 +293,18 @@ class Recorder:
         return lambda **kw: self.calls.append((name, kw))
 
 
+def said_of(mikro, dataset):
+    """What the file says of a dataset: the file's metadata, under the name its link gives."""
+    [link] = dataset.source_files
+    [said] = [
+        kw
+        for name, kw in mikro.calls
+        if name == "set_file_metadata"
+        and (kw["file"], kw["series_identifier"]) == (str(link.file), link.series_identifier)
+    ]
+    return json.loads(said["metadata_string"])
+
+
 def run_action(tmp_path, monkeypatch, source, **options):
     registered = []
     monkeypatch.setattr(M, "space_3d", lambda mikro, name, unit: Space(name, registered))
@@ -468,9 +480,9 @@ def test_a_local_date_is_no_start(tmp_path, monkeypatch):
         ),
     )
     (tmp_path / "scratch").mkdir()
-    [dataset], _, _ = run_action(tmp_path / "scratch", monkeypatch, path)
+    [dataset], mikro, _ = run_action(tmp_path / "scratch", monkeypatch, path)
     assert dataset.how.started_at is None
-    record = json.loads(dataset.anchors[0].ome_metadata.metadata_string)
+    record = said_of(mikro, dataset)
     assert "time zone" in record["time_note"]
     assert record["ome"]["images"][0]["acquisition_date"] == "2026-03-01T10:00:00"
 
@@ -492,14 +504,14 @@ def test_a_stack_recorded_top_down_runs_the_other_way(tmp_path, monkeypatch):
         ),
     )
     (tmp_path / "scratch").mkdir()
-    [dataset], _, _ = run_action(tmp_path / "scratch", monkeypatch, path)
+    [dataset], mikro, _ = run_action(tmp_path / "scratch", monkeypatch, path)
     stage = dataset.how.recording.settings[0]
     assert (stage.part, stage.z.start.to_pint_string(), stage.z.step.to_pint_string()) == (
         "stage", "10 µm", "10 µm",
     )
     [loop] = [b for b in blocks(dataset.how.recording) if b.kind == "LOOP"]
     assert loop.starts.numbers == (2.0, 1.0, 0.0)
-    record = json.loads(dataset.anchors[0].ome_metadata.metadata_string)
+    record = said_of(mikro, dataset)
     assert (record["z_order"], record["position_convention"]) == (
         "reversed from top-down", "first pixel",
     )
@@ -553,9 +565,7 @@ def test_a_plain_greyscale_tiff_converts_uncalibrated(tmp_path, monkeypatch):
     assert registered == []
     [source_file] = dataset.source_files
     assert source_file.series_identifier == "Series:0"
-    image_anchor = dataset.anchors[0]
-    assert image_anchor.ome_metadata is None and image_anchor.microscope is None
-    record = json.loads(image_anchor.acquisition_metadata.metadata_string)
+    record = said_of(mikro, dataset)
     assert (record["format"], record["source_file"]) == ("tiff", "plain.tif")
     assert record["sizes"] == {"c": 1, "y": 32, "x": 48}
     # Its header says nothing of how it came to be, and so neither does the dataset.

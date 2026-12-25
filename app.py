@@ -11,10 +11,9 @@ the OME-XML the file carries — the same document Bio-Formats would have produc
 read as written rather than re-derived. See `ome_tiff` for how series and Images are
 paired, and what is refused.
 
-Everything the file says about an image is pinned to a *coordinate*: facts true of the
-whole image (its OME record) hang off the anchor that pins no axis; facts true of one
-channel (its histogram, its name) hang off that channel's anchor. What it was recorded with
-and how is said once, of the dataset (`ome_recording`).
+What the file says of an image (its OME record) is kept with the file, under the image's own
+id. What it was recorded with and how is said once, of the dataset (`ome_recording`). Facts
+true of one channel (its histogram, its name) hang off that channel's anchor.
 Physical scale is an edge, not a property. An image shares the file's micrometer world
 only where its Planes say where it sits along EVERY spatial axis it has: x and y from the
 first plane's position, and z for a stack from every plane's (`world_offsets`).
@@ -52,7 +51,6 @@ import xarray as xr
 from arkitekt import App, DescriptorOperator, Requires, Task, run
 from mikro import Mikro, build_pyramid, canonical, scales_from, space_3d
 from mikro.api.schema import (
-    AcquisitionMetadataInput,
     ArrayDataset,
     AxisAnchorInput,
     AxisType,
@@ -61,7 +59,6 @@ from mikro.api.schema import (
     CoordinateAnchorInput,
     File,
     LabelInput,
-    OmeMetadataInput,
     PlacementValidity,
     PreferredView,
     ProjectionMode,
@@ -407,7 +404,7 @@ def image_record(
     positions: PlanePositions,
     scale_note: str | None,
 ) -> str:
-    """The OME record of this one image, as the JSON string the anchor takes.
+    """The OME record of this one image, as the JSON string the file's metadata takes.
 
     Reduced to this Image and its instrument rather than the whole file's document: a
     96-well plate would otherwise carry 96 copies of it, and the reduced document is the
@@ -460,8 +457,8 @@ def plain_record(
     data: xr.DataArray,
     scale_note: str | None,
 ) -> str:
-    """The record of a series of a TIFF without OME-XML, as the JSON string the anchor takes:
-    where it came from and what its header says. It names no instrument and says of no
+    """The record of a series of a TIFF without OME-XML, as the JSON string the file's metadata
+    takes: where it came from and what its header says. It names no instrument and says of no
     recording, and so neither does the dataset."""
     series = item.series
     said = {
@@ -1316,25 +1313,12 @@ def convert_image(
 
     if image is None:
         # A plain TIFF: there is no OME record to carry, only what its header says.
-        image_anchor = CoordinateAnchorInput(
-            axis_anchors=(),
-            acquisition_metadata=AcquisitionMetadataInput(
-                format="tiff",
-                metadata_string=plain_record(
-                    file, item, planned.calibration, data, scale_note
-                ),
-            ),
-        )
+        written_as = "tiff"
+        record = plain_record(file, item, planned.calibration, data, scale_note)
         how = Recorded()
     else:
-        image_anchor = CoordinateAnchorInput(
-            axis_anchors=(),
-            ome_metadata=OmeMetadataInput(
-                metadata_string=image_record(
-                    file, item, instrument, rgb_channel, positions, scale_note
-                )
-            ),
-        )
+        written_as = "ome-tiff"
+        record = image_record(file, item, instrument, rgb_channel, positions, scale_note)
         how = recorded(
             dims,
             {str(dim): int(size) for dim, size in data.sizes.items()},
@@ -1346,6 +1330,14 @@ def convert_image(
             channel_index=rgb_channel or 0,
             turned=positions.descending,
         )
+    # What the file says of this image is the file's: kept there, under the name the source
+    # link below gives it, and the dataset carries no copy.
+    mikro.set_file_metadata(
+        file=file.id,
+        series_identifier=series_identifier,
+        format=written_as,
+        metadata_string=record,
+    )
 
     dataset = mikro.create_array_dataset(
         data=pyramid[0],
@@ -1354,12 +1346,7 @@ def convert_image(
         axes=axes_for(
             data, types=dict.fromkeys(extra_types, "INDEX"), long_names=AXIS_LONG_NAMES
         ),
-        anchors=[
-            # No label on the image anchor: a label names a channel, and the image's name
-            # is the dataset's.
-            image_anchor,
-            *channel_anchors(specs),
-        ],
+        anchors=channel_anchors(specs),
         recorded_with=how.recorded_with,
         recording=how.recording,
         started_at=how.started_at,

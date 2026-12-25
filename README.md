@@ -18,9 +18,8 @@ and the OME-XML with [ome-types](https://pypi.org/project/ome-types/):
   to the download, so that the coarser levels do not each re-read the base. A pyramidal
   OME-TIFF is read at its base, and the converter builds its own levels.
 - **The OME record.** Each image's own OME document (its Image and its Instrument) goes
-  on the image anchor as `{"format": "ome-tiff", …}` in the anchor's metadata blob.
-  - The image anchor pins no axis, so it holds over the whole image. Each channel anchor
-    gets its name and its histogram.
+  with the file, under the image's id (`setFileMetadata`, `format: "ome-tiff"`).
+  - Each channel anchor gets its name and its histogram.
   - What the image was recorded with, how and when is the dataset's
     [recording](#recordings).
 - **OME-derived display.** Each channel is drawn in its OME colour. OME's default white
@@ -87,7 +86,7 @@ its base) and its label. Only what the header says is recorded, and nothing is i
   series is staged in its own pixel grid. A calibrated one goes in a micrometer space of
   its own.
 - **Placement**: never. A plain TIFF records no stage position.
-- **The record**: the image anchor carries no OME metadata. Its acquisition metadata
+- **The record**: there is no OME document to keep. The file's metadata
   (`format: "tiff"`) names the source file, the series (`Series:<n>`, also the dataset's
   source link), tifffile's series kind and axes, the pixel type and the sizes. There is no
   recording: the header names no instrument.
