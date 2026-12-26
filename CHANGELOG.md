@@ -2,6 +2,27 @@
 
 <!-- version list -->
 
+## v0.2.0 (2026-12-26)
+
+### Build System
+
+- Needs the mikro client 17.2, which keeps a file's header with the file
+  ([`a7144eb`](https://github.com/arkitektio/ome-tiff-converter/commit/a7144eb894d347ca8aa7d940b983a195a86d8ea7))
+
+### Features
+
+- A dataset says what it was recorded with and how, instead of what state the microscope was in
+  ([`438ba8d`](https://github.com/arkitektio/ome-tiff-converter/commit/438ba8d44c3e40068d2fc891757ebcd4df2344df))
+
+- What the file says of itself is kept with the file
+  ([`560f34d`](https://github.com/arkitektio/ome-tiff-converter/commit/560f34d4eb12a9f0031d4ec0fa0559b09dc237d9))
+
+### Testing
+
+- An anchor has no acquisition window to look at
+  ([`f70b20c`](https://github.com/arkitektio/ome-tiff-converter/commit/f70b20c41e002a9b8c52595f0cc75f0f00402ab7))
+
+
 ## v0.1.6 (2026-12-18)
 
 ### Bug Fixes
