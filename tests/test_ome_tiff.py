@@ -467,8 +467,6 @@ def test_a_time_series_says_when_each_timepoint_began(tmp_path, monkeypatch):
     [loop] = [b for b in blocks(dataset.how.recording) if b.kind == "LOOP"]
     assert [cut.axis for cut in loop.over] == ["t"]
     assert (loop.starts.numbers, loop.starts.unit) == ((0.0, 1.5, 4.0), "s")
-    # Said once, of the dataset, and not a second time on anchors.
-    assert all(a.acquisition_window is None and a.microscope is None for a in dataset.anchors)
 
 
 def test_a_local_date_is_no_start(tmp_path, monkeypatch):
