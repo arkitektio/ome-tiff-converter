@@ -156,12 +156,12 @@ def _made(part: Any) -> dict[str, str | None]:
     }
 
 
-def _serial(part: Any) -> tuple[PartIdentifierInput, ...] | None:
+def _serial(part: Any) -> tuple[PartIdentifierInput, ...]:
     """Which part it is, by its serial number. Every maker counts for itself, so a number
     without one names nothing."""
     maker, serial = known(part.manufacturer), known(part.serial_number)
     if maker is None or not identifier(PartScope.UNIT, serial):
-        return None
+        return ()
     return tuple(identifier(PartScope.UNIT, f"{maker} {serial}"))
 
 
