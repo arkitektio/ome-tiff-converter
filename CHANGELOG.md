@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v0.2.1 (2026-12-28)
+
+### Bug Fixes
+
+- A part without an identifier has an empty list of them
+  ([`6c85fbe`](https://github.com/arkitektio/ome-tiff-converter/commit/6c85fbee56fb3d62728aae3e0e576675382636be))
+
+
 ## v0.2.0 (2026-12-26)
 
 ### Build System

@@ -102,7 +102,7 @@ from recorded import text
 logger = logging.getLogger(__name__)
 
 # The version of the app. A release is the commit tagged with it (v1.2.3).
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 app = App(
     "ome-tiff-converter",
